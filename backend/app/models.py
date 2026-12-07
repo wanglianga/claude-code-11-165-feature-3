@@ -272,6 +272,216 @@ class Installation(Base):
     created_at: Mapped[int] = mapped_column(Integer)
 
 
+# --- 制品签发与客户端信任轮换（本地模拟，不使用真实密钥/密码学） ----------------
+# 设计原则：
+# - 签名是端内受控操作产生的**签发记录**，绑定制品内容摘要、签发身份与有效期；
+#   客户端只接受端内可查的签名，且摘要必须与实际文件一致，手填字符串不算签名。
+# - 签发身份由签发主管登记有效期与撤销；独立签发员核对获批构建与实际待发制品后签发，
+#   构建开发者不能自批自签。
+# - 根身份独立既有；根签的身份状态说明（可离线、带有效期）与本机挑战绑定的信任更新声明
+#   是信任变更的唯一来源。受信集合只能在线核验根声明后变更，制品包附带文件无权改信任。
+# - 全部表只增；撤销/到期通过新行表达，历史安装保留当时依据。
+
+
+class RootIdentity(Base):
+    """独立既有的模拟根身份（信任锚）。不参与制品签发，只签发信任/状态声明。"""
+    __tablename__ = "root_identities"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    root_no: Mapped[str] = mapped_column(String(16), unique=True)  # ROOT-n
+    display_name: Mapped[str] = mapped_column(String(128))
+    note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[int] = mapped_column(Integer)
+
+
+class SigningIdentity(Base):
+    """签发身份：签发主管登记旧/新身份、可用期间与撤销。"""
+    __tablename__ = "signing_identities"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    identity_no: Mapped[str] = mapped_column(String(16), unique=True)  # SIG-n
+    display_name: Mapped[str] = mapped_column(String(128))
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id"))
+    # active | revoked | expired（到期由校验时按 valid_until 推导，撤销为显式新事实）
+    state: Mapped[str] = mapped_column(String(16), default="active")
+    valid_from: Mapped[int] = mapped_column(Integer)
+    valid_until: Mapped[int] = mapped_column(Integer)
+    registered_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    registered_at: Mapped[int] = mapped_column(Integer)
+    revoked_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    revoked_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    revoke_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    note: Mapped[str] = mapped_column(Text, default="")
+
+
+class ReleaseArtifact(Base):
+    """待发制品：对应一个已批准构建，带实际虚构文件内容与模拟内容摘要。"""
+    __tablename__ = "release_artifacts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    artifact_no: Mapped[str] = mapped_column(String(16), unique=True)  # ART-n
+    build_id: Mapped[int] = mapped_column(ForeignKey("builds.id"))
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id"))
+    content_ref: Mapped[str] = mapped_column(String(128))  # 虚构文件名/包引用
+    content: Mapped[str] = mapped_column(Text)            # 虚构文件实际内容
+    content_digest: Mapped[str] = mapped_column(String(128))  # 受控模拟摘要
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[int] = mapped_column(Integer)
+    note: Mapped[str] = mapped_column(Text, default="")
+
+
+class ArtifactSignature(Base):
+    """一次独立制品签发记录（双签 = 同制品两个身份各一行）。只增不可变。"""
+    __tablename__ = "artifact_signatures"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    sig_no: Mapped[str] = mapped_column(String(16), unique=True)  # SIGREC-n
+    artifact_id: Mapped[int] = mapped_column(ForeignKey("release_artifacts.id"))
+    identity_id: Mapped[int] = mapped_column(ForeignKey("signing_identities.id"))
+    signer_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    # 绑定时的三要素：实际内容摘要、来源构建、身份有效期快照
+    digest_bound: Mapped[str] = mapped_column(String(128))
+    build_id_bound: Mapped[int] = mapped_column(ForeignKey("builds.id"))
+    build_no_bound: Mapped[str] = mapped_column(String(16))
+    identity_valid_from: Mapped[int] = mapped_column(Integer)
+    identity_valid_until: Mapped[int] = mapped_column(Integer)
+    sig_value: Mapped[str] = mapped_column(String(256))  # 受控模拟签名字串（非密码学）
+    # pending_receipt | receipt_unknown | acknowledged | failed
+    receipt_state: Mapped[str] = mapped_column(String(24), default="pending_receipt")
+    receipt_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[int] = mapped_column(Integer)
+    acknowledged_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    __table_args__ = (UniqueConstraint("artifact_id", "identity_id"),)
+
+
+class RootTrustStatement(Base):
+    __tablename__ = "root_trust_statements"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    stmt_no: Mapped[str] = mapped_column(String(16), unique=True)  # RTS-n
+    root_id: Mapped[int] = mapped_column(ForeignKey("root_identities.id"))
+    # status_doc = 身份状态说明（产品范围、可离线持有、带有效期）；
+    # trust_declaration = 绑定本机挑战的信任更新声明（仅单台设备范围）
+    kind: Mapped[str] = mapped_column(String(24))
+    target_identity_id: Mapped[int] = mapped_column(ForeignKey("signing_identities.id"))
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id"))
+    # trusted | revoked
+    state_attested: Mapped[str] = mapped_column(String(16), default="trusted")
+    valid_from: Mapped[int] = mapped_column(Integer)
+    valid_until: Mapped[int] = mapped_column(Integer)
+    # 仅 trust_declaration 使用：绑定设备与本机即时挑战
+    client_device_id: Mapped[int | None] = mapped_column(
+        ForeignKey("client_devices.id"), nullable=True)
+    challenge_id: Mapped[int | None] = mapped_column(
+        ForeignKey("client_challenges.id"), nullable=True)
+    challenge_nonce: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    scope: Mapped[dict] = mapped_column(JSON, default=dict)
+    root_signature: Mapped[str] = mapped_column(String(256))
+    issued_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    issued_at: Mapped[int] = mapped_column(Integer)
+    note: Mapped[str] = mapped_column(Text, default="")
+
+
+class ClientDevice(Base):
+    """模拟客户端设备；online 仅表示此刻能否连接已认证管理端。"""
+    __tablename__ = "client_devices"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    device_no: Mapped[str] = mapped_column(String(16), unique=True)  # CL-n
+    name: Mapped[str] = mapped_column(String(128))
+    customer: Mapped[str] = mapped_column(String(128))
+    online: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[int] = mapped_column(Integer)
+    note: Mapped[str] = mapped_column(Text, default="")
+
+
+class ClientChallenge(Base):
+    """本机即时挑战：仅在线、经认证管理端可产生；声明必须回填同一 nonce。"""
+    __tablename__ = "client_challenges"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    nonce: Mapped[str] = mapped_column(String(64), unique=True)
+    device_id: Mapped[int] = mapped_column(ForeignKey("client_devices.id"))
+    # open | consumed | expired
+    state: Mapped[str] = mapped_column(String(16), default="open")
+    created_at: Mapped[int] = mapped_column(Integer)
+    consumed_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    consumed_by_rts_id: Mapped[int | None] = mapped_column(
+        ForeignKey("root_trust_statements.id"), nullable=True)
+
+
+class ClientTrustEntry(Base):
+    """设备本地受信身份集合的只增变更行；只能由在线核验根声明产生。"""
+    __tablename__ = "client_trust_entries"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    device_id: Mapped[int] = mapped_column(ForeignKey("client_devices.id"))
+    identity_id: Mapped[int] = mapped_column(ForeignKey("signing_identities.id"))
+    # trusted | revoked
+    state: Mapped[str] = mapped_column(String(16))
+    source_rts_id: Mapped[int | None] = mapped_column(
+        ForeignKey("root_trust_statements.id"), nullable=True)
+    effective_at: Mapped[int] = mapped_column(Integer)
+    note: Mapped[str] = mapped_column(Text, default="")
+
+
+class ClientStatusDocHold(Base):
+    """设备持有的根签身份状态说明（离线可用，按其有效期约束离线验证）。"""
+    __tablename__ = "client_status_doc_holds"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    device_id: Mapped[int] = mapped_column(ForeignKey("client_devices.id"))
+    rts_id: Mapped[int] = mapped_column(ForeignKey("root_trust_statements.id"))
+    obtained_at: Mapped[int] = mapped_column(Integer)
+    __table_args__ = (UniqueConstraint("device_id", "rts_id"),)
+
+
+class ClientSignatureCache(Base):
+    """端内可查签名缓存：随制品包导入或在线取得；它不是受信集合，不能改信任。"""
+    __tablename__ = "client_signature_cache"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    device_id: Mapped[int] = mapped_column(ForeignKey("client_devices.id"))
+    signature_id: Mapped[int] = mapped_column(ForeignKey("artifact_signatures.id"))
+    # import_package（离线导入既有接口） | online_fetch
+    source: Mapped[str] = mapped_column(String(24))
+    cached_at: Mapped[int] = mapped_column(Integer)
+    __table_args__ = (UniqueConstraint("device_id", "signature_id"),)
+
+
+class ClientImport(Base):
+    """管理员把制品文件导入设备的记录（既有接口：支持离线文件导入）。
+
+    导入只落实际文件与端内签名缓存，不修改受信集合。
+    """
+    __tablename__ = "client_imports"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    import_no: Mapped[str] = mapped_column(String(16), unique=True)  # IMP-n
+    device_id: Mapped[int] = mapped_column(ForeignKey("client_devices.id"))
+    artifact_id: Mapped[int] = mapped_column(ForeignKey("release_artifacts.id"))
+    # offline_file | online_fetch
+    method: Mapped[str] = mapped_column(String(24))
+    actual_content: Mapped[str] = mapped_column(Text)
+    actual_digest: Mapped[str] = mapped_column(String(128))
+    actor_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[int] = mapped_column(Integer)
+    note: Mapped[str] = mapped_column(Text, default="")
+
+
+class InstallReport(Base):
+    """客户端验证与安装回告（只增；重复回告标记 duplicate 并关联首报）。"""
+    __tablename__ = "install_reports"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    report_no: Mapped[str] = mapped_column(String(16), unique=True)  # RPT-n
+    device_id: Mapped[int] = mapped_column(ForeignKey("client_devices.id"))
+    artifact_id: Mapped[int] = mapped_column(ForeignKey("release_artifacts.id"))
+    # accepted | rejected | pending_verification
+    decision: Mapped[str] = mapped_column(String(24))
+    installed: Mapped[bool] = mapped_column(Boolean, default=False)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    matched_signature_id: Mapped[int | None] = mapped_column(
+        ForeignKey("artifact_signatures.id"), nullable=True)
+    installed_build_no: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    installed_digest: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # 判定时的完整依据快照（身份状态、状态说明有效期、逐条签名核验），历史可解释
+    basis: Mapped[dict] = mapped_column(JSON, default=dict)
+    # first | duplicate
+    report_state: Mapped[str] = mapped_column(String(16), default="first")
+    duplicate_of_id: Mapped[int | None] = mapped_column(
+        ForeignKey("install_reports.id"), nullable=True)
+    created_at: Mapped[int] = mapped_column(Integer)
+
+
 # --- 全局事件日志（历史解释） -------------------------------------------------
 
 class EventLog(Base):

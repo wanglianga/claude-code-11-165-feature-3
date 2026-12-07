@@ -1,6 +1,8 @@
 // API 客户端：演示级认证用请求头 X-User-Name，角色取自后端种子用户。
 
-export type Role = "reporter" | "developer" | "qa" | "release" | "support";
+export type Role =
+  | "reporter" | "developer" | "qa" | "release" | "support"
+  | "signing_admin" | "signer" | "root";
 
 export interface User {
   id: number;
@@ -186,6 +188,179 @@ export interface ProtocolInfo {
   rules: string[];
   sample: Record<string, unknown>;
   tradeoff: string;
+}
+
+// --- 制品签发与信任轮换 -------------------------------------------------------
+
+export interface SigningProtocol {
+  selected: string;
+  legacy_grace_days: number;
+  options: {
+    key: string; selected: boolean; name: string; rule: string;
+    per_artifact_signing_ops: number;
+  }[];
+  constraints: string[];
+}
+
+export interface SigningIdentity {
+  id: number;
+  identity_no: string;
+  display_name: string;
+  product_id: number;
+  state: string;
+  valid_from: number;
+  valid_until: number;
+  registered_at: number;
+  revoked_at: number | null;
+  revoke_reason: string | null;
+  note: string;
+  effective_now: boolean;
+  effective_reason: string;
+}
+
+export interface ArtifactSignature {
+  id: number;
+  sig_no: string;
+  artifact_id: number;
+  identity_id: number;
+  identity_no: string;
+  signer: User;
+  digest_bound: string;
+  build_id_bound: number;
+  build_no_bound: string;
+  identity_valid_from: number;
+  identity_valid_until: number;
+  sig_value: string;
+  receipt_state: string;
+  receipt_note: string | null;
+  created_at: number;
+  acknowledged_at: number | null;
+}
+
+export interface ReleaseArtifact {
+  id: number;
+  artifact_no: string;
+  build_id: number;
+  build_no: string;
+  product_id: number;
+  content_ref: string;
+  content: string;
+  content_digest: string;
+  created_at: number;
+  note: string;
+  signatures: ArtifactSignature[];
+  signature_count: number;
+}
+
+export interface RootStatement {
+  id: number;
+  stmt_no: string;
+  kind: string;
+  identity_id: number;
+  identity_no: string;
+  product_id: number;
+  state_attested: string;
+  valid_from: number;
+  valid_until: number;
+  device_id: number | null;
+  device_no: string | null;
+  challenge_id: number | null;
+  challenge_nonce: string | null;
+  scope: Record<string, unknown>;
+  root_signature: string;
+  issued_at: number;
+  note: string;
+}
+
+export interface TrustEntry {
+  id: number;
+  device_id: number;
+  identity_id: number;
+  identity_no: string;
+  state: string;
+  source_rts_id: number | null;
+  effective_at: number;
+  note: string;
+}
+
+export interface StatusDocHold {
+  hold_id: number;
+  rts_id: number;
+  stmt_no: string;
+  identity_no: string;
+  state_attested: string;
+  valid_until: number;
+  obtained_at: number;
+  in_validity: boolean;
+}
+
+export interface ClientDevice {
+  id: number;
+  device_no: string;
+  name: string;
+  customer: string;
+  online: boolean;
+  created_at: number;
+  note: string;
+  trust_entries: TrustEntry[];
+  status_docs: StatusDocHold[];
+}
+
+export interface ClientImport {
+  id: number;
+  import_no: string;
+  device_id: number;
+  device_no: string;
+  artifact_id: number;
+  artifact_no: string;
+  method: string;
+  actual_digest: string;
+  registered_digest: string;
+  swapped: boolean;
+  created_at: number;
+  note: string;
+}
+
+export interface SignatureCheck {
+  sig_no: string;
+  identity: string;
+  in_device_cache: boolean;
+  ok: boolean;
+  problems: string[];
+}
+
+export interface InstallReport {
+  id: number;
+  report_no: string;
+  device_id: number;
+  device_no: string;
+  artifact_id: number;
+  artifact_no: string;
+  decision: string;
+  installed: boolean;
+  reason: string;
+  matched_signature_id: number | null;
+  installed_build_no: string | null;
+  installed_digest: string | null;
+  basis: {
+    device: string; artifact: string; build_no: string;
+    actual_digest: string; registered_digest: string;
+    content_swapped: boolean; online: boolean; checked_at: number;
+    signature_checks: SignatureCheck[];
+  };
+  report_state: string;
+  duplicate_of_id: number | null;
+  created_at: number;
+}
+
+export interface Challenge {
+  id: number;
+  nonce: string;
+  device_id: number;
+  state: string;
+  created_at: number;
+  consumed_at: number | null;
+  consumed_by_rts_id: number | null;
 }
 
 let currentUser = "";

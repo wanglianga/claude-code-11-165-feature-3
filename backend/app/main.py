@@ -23,6 +23,8 @@ from .services import builds as svc_builds
 from .services import qa as svc_qa
 from .services import runner
 from .services import release as svc_release
+from .services import signing as svc_signing
+from .services import clients as svc_clients
 from .services.common import log
 
 app = FastAPI(title="软件缺陷与验收构建协作平台", version="1.0.0")
@@ -398,6 +400,211 @@ def support_close(defect_id: int, version: str, db: Session = Depends(get_db),
         return svc_release.support_close_attempt(db, user, d, version)
     except Exception as exc:  # noqa: BLE001
         return _raise(exc)
+
+
+# --- 制品签发与客户端信任轮换 -------------------------------------------------
+
+@app.get("/api/signing/protocol")
+def signing_protocol(_: m.User = Depends(current_user)):
+    return svc_signing.transition_protocol()
+
+
+@app.get("/api/signing/root")
+def list_root(db: Session = Depends(get_db), _: m.User = Depends(current_user)):
+    return [ser.root_identity_dict(r) for r in db.execute(
+        select(m.RootIdentity).order_by(m.RootIdentity.id)).scalars().all()]
+
+
+@app.get("/api/signing/identities")
+def list_identities(db: Session = Depends(get_db), _: m.User = Depends(current_user)):
+    return [ser.identity_dict(db, x) for x in db.execute(
+        select(m.SigningIdentity).order_by(m.SigningIdentity.id)).scalars().all()]
+
+
+@app.post("/api/signing/identities", status_code=201)
+def register_identity(data: s.IdentityRegisterIn, db: Session = Depends(get_db),
+                      user: m.User = Depends(current_user)):
+    try:
+        it = svc_signing.register_identity(db, user, data)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return ser.identity_dict(db, it)
+
+
+@app.post("/api/signing/identities/{identity_id}/revoke")
+def revoke_identity(identity_id: int, data: s.IdentityRevokeIn,
+                    db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    try:
+        it = svc_signing.revoke_identity(db, user, identity_id, data.reason)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return ser.identity_dict(db, it)
+
+
+@app.get("/api/signing/artifacts")
+def list_artifacts(db: Session = Depends(get_db), _: m.User = Depends(current_user)):
+    return [ser.artifact_dict(db, a) for a in db.execute(
+        select(m.ReleaseArtifact).order_by(m.ReleaseArtifact.id)).scalars().all()]
+
+
+@app.post("/api/signing/artifacts", status_code=201)
+def create_artifact(data: s.ArtifactIn, db: Session = Depends(get_db),
+                    user: m.User = Depends(current_user)):
+    try:
+        a = svc_signing.create_artifact(db, user, data)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return ser.artifact_dict(db, a)
+
+
+@app.get("/api/signing/signatures")
+def list_signatures(db: Session = Depends(get_db), _: m.User = Depends(current_user)):
+    return [ser.signature_dict(db, g) for g in db.execute(
+        select(m.ArtifactSignature).order_by(m.ArtifactSignature.id)).scalars().all()]
+
+
+@app.post("/api/signing/sign", status_code=201)
+def sign_artifact(data: s.SignArtifactIn, db: Session = Depends(get_db),
+                  user: m.User = Depends(current_user)):
+    try:
+        g = svc_signing.sign_artifact(db, user, data)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return ser.signature_dict(db, g)
+
+
+@app.post("/api/signing/signatures/{signature_id}/receipt-unknown")
+def receipt_unknown(signature_id: int, data: s.ReceiptUnknownIn,
+                    db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    try:
+        g = svc_signing.mark_receipt_unknown(db, user, signature_id, data.note)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return ser.signature_dict(db, g)
+
+
+@app.post("/api/signing/signatures/{signature_id}/receipt-resolve")
+def receipt_resolve(signature_id: int, data: s.ReceiptResolveIn,
+                    db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    try:
+        g = svc_signing.resolve_receipt(db, user, signature_id, data.state, data.note)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return ser.signature_dict(db, g)
+
+
+@app.get("/api/signing/root-statements")
+def list_rts(db: Session = Depends(get_db), _: m.User = Depends(current_user)):
+    return [ser.rts_dict(db, r) for r in db.execute(
+        select(m.RootTrustStatement).order_by(m.RootTrustStatement.id)).scalars().all()]
+
+
+@app.post("/api/signing/status-doc", status_code=201)
+def issue_status_doc(data: s.StatusDocIn, db: Session = Depends(get_db),
+                     user: m.User = Depends(current_user)):
+    try:
+        r = svc_signing.issue_status_doc(db, user, data)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return ser.rts_dict(db, r)
+
+
+@app.post("/api/signing/trust-declaration", status_code=201)
+def issue_trust_decl(data: s.TrustDeclIn, db: Session = Depends(get_db),
+                     user: m.User = Depends(current_user)):
+    try:
+        r = svc_signing.issue_trust_declaration(db, user, data)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return ser.rts_dict(db, r)
+
+
+# --- 客户端设备、信任与验证安装 ------------------------------------------------
+
+@app.get("/api/clients")
+def list_clients(db: Session = Depends(get_db), _: m.User = Depends(current_user)):
+    return [ser.device_dict(db, d) for d in db.execute(
+        select(m.ClientDevice).order_by(m.ClientDevice.id)).scalars().all()]
+
+
+@app.post("/api/clients/{device_id}/online")
+def set_online(device_id: int, data: s.DeviceOnlineIn, db: Session = Depends(get_db),
+               user: m.User = Depends(current_user)):
+    try:
+        d = svc_clients.set_device_online(db, user, device_id, data.online)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return ser.device_dict(db, d)
+
+
+@app.post("/api/clients/{device_id}/challenge", status_code=201)
+def create_challenge(device_id: int, db: Session = Depends(get_db),
+                     user: m.User = Depends(current_user)):
+    try:
+        c = svc_clients.create_challenge(db, user, device_id)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return ser.challenge_dict(c)
+
+
+@app.get("/api/clients/challenges")
+def list_challenges(db: Session = Depends(get_db), _: m.User = Depends(current_user)):
+    return [ser.challenge_dict(c) for c in db.execute(
+        select(m.ClientChallenge).order_by(m.ClientChallenge.id)).scalars().all()]
+
+
+@app.post("/api/clients/{device_id}/status-doc", status_code=201)
+def obtain_status_doc(device_id: int, data: s.ObtainStatusDocIn,
+                      db: Session = Depends(get_db), user: m.User = Depends(current_user)):
+    try:
+        h = svc_clients.obtain_status_doc(db, user, device_id, data.rts_id)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return {"hold_id": h.id, "device_id": h.device_id, "rts_id": h.rts_id,
+            "obtained_at": h.obtained_at}
+
+
+@app.post("/api/clients/{device_id}/apply-trust", status_code=201)
+def apply_trust(device_id: int, data: s.ApplyTrustIn, db: Session = Depends(get_db),
+                user: m.User = Depends(current_user)):
+    try:
+        e = svc_clients.apply_trust_declaration(db, user, device_id, data.rts_id)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return ser.trust_entry_dict(db, e)
+
+
+@app.get("/api/clients/imports")
+def list_imports(db: Session = Depends(get_db), _: m.User = Depends(current_user)):
+    return [ser.import_dict(db, i) for i in db.execute(
+        select(m.ClientImport).order_by(m.ClientImport.id)).scalars().all()]
+
+
+@app.post("/api/clients/import", status_code=201)
+def import_artifact(data: s.ClientImportIn, db: Session = Depends(get_db),
+                    user: m.User = Depends(current_user)):
+    try:
+        im = svc_clients.import_artifact(db, user, data)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return ser.import_dict(db, im)
+
+
+@app.get("/api/clients/reports")
+def list_reports(db: Session = Depends(get_db), _: m.User = Depends(current_user)):
+    return [ser.report_dict(db, r) for r in db.execute(
+        select(m.InstallReport).order_by(m.InstallReport.id)).scalars().all()]
+
+
+@app.post("/api/clients/verify-install", status_code=201)
+def verify_install(data: s.ClientVerifyIn, db: Session = Depends(get_db),
+                   user: m.User = Depends(current_user)):
+    try:
+        rp = svc_clients.verify_and_install(
+            db, user, data.device_id, data.artifact_id, data.foreign_signature_id)
+    except Exception as exc:  # noqa: BLE001
+        return _raise(exc)
+    return ser.report_dict(db, rp)
 
 
 # --- 事件日志 ----------------------------------------------------------------

@@ -5,7 +5,8 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 
 echo "==> 构建前端"
 cd "$ROOT/frontend"
-/opt/node-22/bin/npm install --registry=https://registry.npmmirror.com
+# 缓存放到项目内，避免容器中 HOME npm 缓存目录不可写导致安装失败
+/opt/node-22/bin/npm install --registry=https://registry.npmmirror.com --cache="$ROOT/.npm-cache"
 /opt/node-22/bin/npm run build
 
 echo "==> 准备后端虚拟环境"

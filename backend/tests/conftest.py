@@ -82,3 +82,87 @@ def tick(client, minutes):
                     json={"minutes": minutes})
     assert r.status_code == 200, r.text
     return r.json()
+
+
+def clock_now(client):
+    return client.get("/api/clock", headers=auth("quinn")).json()["sim_minute"]
+
+
+def goto_minute(client, target):
+    """确定性地把模拟时钟推进到指定分钟（只进不退），与 QA 耗时解耦。"""
+    cur = clock_now(client)
+    assert target >= cur, f"时钟只能前进：当前 {cur}，目标 {target}"
+    while cur < target:
+        step = min(200, target - cur)
+        tick(client, step)
+        cur = clock_now(client)
+    return cur
+
+
+# --- 制品签发与信任轮换装配助手 -----------------------------------------------
+
+def make_approved_build(client, *, by="devlin", versions=("2.4.0",)):
+    """缺陷 → 用例 → 全通过运行 → 发布员批准，返回已批准构建视图。"""
+    make_defect(client, versions=versions)
+    client.post("/api/defects/1/repro", headers=auth("quinn"),
+                json={"verdict": "reproduced", "note": "稳定复现"})
+    inputs = make_test_inputs()
+    make_test_cases(client, inputs)
+    build = make_build(client, passing_edition(inputs), by=by)
+    client.post("/api/runs", headers=auth("quinn"), json={"build_id": build["id"]})
+    tick(client, 18)
+    r = client.post(f"/api/builds/{build['id']}/approve", headers=auth("rita"),
+                    json={"note": "全配置同构建通过"})
+    assert r.status_code == 200, r.text
+    return build
+
+
+def make_artifact(client, build, content="AURORA-PKG::payload-v2.4.0",
+                  content_ref="aurora-2.4.0.pkg"):
+    r = client.post("/api/signing/artifacts", headers=auth("rita"), json={
+        "build_id": build["id"], "content_ref": content_ref, "content": content})
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def get_identities(client):
+    rows = client.get("/api/signing/identities", headers=auth("ivy")).json()
+    return {x["identity_no"]: x for x in rows}
+
+
+def get_devices(client):
+    rows = client.get("/api/clients", headers=auth("rita")).json()
+    return {x["device_no"]: x for x in rows}
+
+
+def sign_with(client, artifact, identity_no, *, digest=None, receipt="acknowledged"):
+    identities = get_identities(client)
+    return client.post("/api/signing/sign", headers=auth("sven"), json={
+        "artifact_id": artifact["id"],
+        "identity_id": identities[identity_no]["id"],
+        "actual_digest": digest if digest is not None else artifact["content_digest"],
+        "simulate_receipt": receipt,
+    })
+
+
+def dual_sign(client, artifact):
+    r1 = sign_with(client, artifact, "SIG-1")
+    r2 = sign_with(client, artifact, "SIG-2")
+    assert r1.status_code == 201 and r2.status_code == 201, (r1.text, r2.text)
+    return r1.json(), r2.json()
+
+
+def import_to(client, device_no, artifact, **extra):
+    devices = get_devices(client)
+    body = {"device_id": devices[device_no]["id"],
+            "artifact_id": artifact["id"], "method": "offline_file", **extra}
+    r = client.post("/api/clients/import", headers=auth("rita"), json=body)
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def verify(client, device_no, artifact, **extra):
+    devices = get_devices(client)
+    return client.post("/api/clients/verify-install", headers=auth("rita"), json={
+        "device_id": devices[device_no]["id"],
+        "artifact_id": artifact["id"], **extra})

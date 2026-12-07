@@ -142,3 +142,139 @@ def event_dict(db: Session, e: m.EventLog) -> dict:
     return {"id": e.id, "ts": e.ts, "category": e.category, "message": e.message,
             "payload": e.payload, "actor": user_ref(db.get(m.User, e.actor_id))
             if e.actor_id else None}
+
+
+# --- 制品签发与信任轮换只读视图 -----------------------------------------------
+
+def root_identity_dict(r: m.RootIdentity) -> dict:
+    return {"id": r.id, "root_no": r.root_no, "display_name": r.display_name,
+            "note": r.note, "created_at": r.created_at}
+
+
+def identity_dict(db: Session, it: m.SigningIdentity) -> dict:
+    from .services.signing import identity_effective
+    effective, why = identity_effective(it, clock_now(db))
+    return {
+        "id": it.id, "identity_no": it.identity_no, "display_name": it.display_name,
+        "product_id": it.product_id, "state": it.state,
+        "valid_from": it.valid_from, "valid_until": it.valid_until,
+        "registered_by": user_ref(db.get(m.User, it.registered_by)),
+        "registered_at": it.registered_at, "revoked_at": it.revoked_at,
+        "revoke_reason": it.revoke_reason, "note": it.note,
+        "effective_now": effective, "effective_reason": why,
+    }
+
+
+def clock_now(db: Session) -> int:
+    from .db import clock
+    return clock.now()
+
+
+def signature_dict(db: Session, g: m.ArtifactSignature) -> dict:
+    identity = db.get(m.SigningIdentity, g.identity_id)
+    signer = db.get(m.User, g.signer_id)
+    return {
+        "id": g.id, "sig_no": g.sig_no, "artifact_id": g.artifact_id,
+        "identity_id": g.identity_id, "identity_no": identity.identity_no,
+        "signer": user_ref(signer), "digest_bound": g.digest_bound,
+        "build_id_bound": g.build_id_bound, "build_no_bound": g.build_no_bound,
+        "identity_valid_from": g.identity_valid_from,
+        "identity_valid_until": g.identity_valid_until,
+        "sig_value": g.sig_value, "receipt_state": g.receipt_state,
+        "receipt_note": g.receipt_note, "created_at": g.created_at,
+        "acknowledged_at": g.acknowledged_at,
+    }
+
+
+def artifact_dict(db: Session, a: m.ReleaseArtifact) -> dict:
+    build = db.get(m.Build, a.build_id)
+    sigs = db.execute(select(m.ArtifactSignature).where(
+        m.ArtifactSignature.artifact_id == a.id).order_by(
+        m.ArtifactSignature.id)).scalars().all()
+    return {
+        "id": a.id, "artifact_no": a.artifact_no, "build_id": a.build_id,
+        "build_no": build.build_no, "product_id": a.product_id,
+        "content_ref": a.content_ref, "content": a.content,
+        "content_digest": a.content_digest, "created_at": a.created_at,
+        "note": a.note,
+        "signatures": [signature_dict(db, g) for g in sigs],
+        "signature_count": len(sigs),
+    }
+
+
+def rts_dict(db: Session, r: m.RootTrustStatement) -> dict:
+    identity = db.get(m.SigningIdentity, r.target_identity_id)
+    device = db.get(m.ClientDevice, r.client_device_id) if r.client_device_id else None
+    return {
+        "id": r.id, "stmt_no": r.stmt_no, "kind": r.kind,
+        "root_id": r.root_id, "identity_id": r.target_identity_id,
+        "identity_no": identity.identity_no, "product_id": r.product_id,
+        "state_attested": r.state_attested, "valid_from": r.valid_from,
+        "valid_until": r.valid_until,
+        "device_id": r.client_device_id,
+        "device_no": device.device_no if device else None,
+        "challenge_id": r.challenge_id, "challenge_nonce": r.challenge_nonce,
+        "scope": r.scope, "root_signature": r.root_signature,
+        "issued_at": r.issued_at, "note": r.note,
+    }
+
+
+def challenge_dict(c: m.ClientChallenge) -> dict:
+    return {"id": c.id, "nonce": c.nonce, "device_id": c.device_id,
+            "state": c.state, "created_at": c.created_at,
+            "consumed_at": c.consumed_at, "consumed_by_rts_id": c.consumed_by_rts_id}
+
+
+def trust_entry_dict(db: Session, e: m.ClientTrustEntry) -> dict:
+    identity = db.get(m.SigningIdentity, e.identity_id)
+    return {"id": e.id, "device_id": e.device_id, "identity_id": e.identity_id,
+            "identity_no": identity.identity_no, "state": e.state,
+            "source_rts_id": e.source_rts_id, "effective_at": e.effective_at,
+            "note": e.note}
+
+
+def device_dict(db: Session, d: m.ClientDevice) -> dict:
+    from .services.clients import current_trust_map, _held_status_docs
+    trust = current_trust_map(db, d.id)
+    trust_view = []
+    for identity_id, state in trust.items():
+        identity = db.get(m.SigningIdentity, identity_id)
+        trust_view.append({"identity_id": identity_id,
+                           "identity_no": identity.identity_no, "state": state})
+    docs = []
+    for hold, rts in _held_status_docs(db, d.id):
+        identity = db.get(m.SigningIdentity, rts.target_identity_id)
+        docs.append({"hold_id": hold.id, "rts_id": rts.id, "stmt_no": rts.stmt_no,
+                     "identity_no": identity.identity_no,
+                     "state_attested": rts.state_attested,
+                     "valid_until": rts.valid_until, "obtained_at": hold.obtained_at,
+                     "in_validity": rts.valid_from <= clock_now(db) <= rts.valid_until})
+    return {"id": d.id, "device_no": d.device_no, "name": d.name,
+            "customer": d.customer, "online": d.online, "created_at": d.created_at,
+            "note": d.note, "trust_entries": trust_view, "status_docs": docs}
+
+
+def import_dict(db: Session, im: m.ClientImport) -> dict:
+    artifact = db.get(m.ReleaseArtifact, im.artifact_id)
+    device = db.get(m.ClientDevice, im.device_id)
+    return {"id": im.id, "import_no": im.import_no, "device_id": im.device_id,
+            "device_no": device.device_no, "artifact_id": im.artifact_id,
+            "artifact_no": artifact.artifact_no, "method": im.method,
+            "actual_digest": im.actual_digest,
+            "registered_digest": artifact.content_digest,
+            "swapped": im.actual_digest != artifact.content_digest,
+            "created_at": im.created_at, "note": im.note}
+
+
+def report_dict(db: Session, rp: m.InstallReport) -> dict:
+    device = db.get(m.ClientDevice, rp.device_id)
+    artifact = db.get(m.ReleaseArtifact, rp.artifact_id)
+    return {"id": rp.id, "report_no": rp.report_no, "device_id": rp.device_id,
+            "device_no": device.device_no, "artifact_id": rp.artifact_id,
+            "artifact_no": artifact.artifact_no, "decision": rp.decision,
+            "installed": rp.installed, "reason": rp.reason,
+            "matched_signature_id": rp.matched_signature_id,
+            "installed_build_no": rp.installed_build_no,
+            "installed_digest": rp.installed_digest, "basis": rp.basis,
+            "report_state": rp.report_state, "duplicate_of_id": rp.duplicate_of_id,
+            "created_at": rp.created_at}
